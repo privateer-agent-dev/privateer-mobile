@@ -56,6 +56,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.app.NotificationCompat
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -407,7 +408,8 @@ class VkAuthActivity : ComponentActivity() {
     private var loginHandled = false
     private var joinHash = ""
     private var joinUrlIndex = 0
-    private var awaitingLoginBeforeJoin = false
+    private var awaitingLoginBeforeJoin by mutableStateOf(false)
+    private var joiningAfterLogin by mutableStateOf(false)
     private var join404Retries = 0
     private var loginFlowAttempt = 0
     private var loginRetryInProgress = false
@@ -744,14 +746,6 @@ class VkAuthActivity : ComponentActivity() {
                 currentJoinUrl()
             }
         }
-        val statusText = when (screenMode) {
-            VkAuthScreenMode.LOGIN -> "Войдите в аккаунт VK"
-            VkAuthScreenMode.JOIN_CALL -> when {
-                awaitingLoginBeforeJoin -> "Сначала войдите в аккаунт VK"
-                else -> "Подтверждаем вход в звонок…"
-            }
-        }
-
         CookieManager.getInstance().setAcceptCookie(true)
         VkAuthWebViewManager.logAuth(
             "WebView: mode=$screenMode, url=$startUrl, vkCookie=${VkAuthWebViewManager.hasVkSessionCookie()}, awaitingLogin=$awaitingLoginBeforeJoin"
@@ -761,6 +755,11 @@ class VkAuthActivity : ComponentActivity() {
             BackHandler { cancelAuth() }
             MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
                 var isLoading by rememberSaveable { mutableStateOf(true) }
+                val statusText = when {
+                    screenMode == VkAuthScreenMode.LOGIN -> "Войдите в аккаунт VK"
+                    awaitingLoginBeforeJoin && !joiningAfterLogin -> "Сначала войдите в аккаунт VK"
+                    else -> "Подтверждаем вход в звонок…"
+                }
 
                 Box(modifier = Modifier.fillMaxSize()) {
                     Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
@@ -865,8 +864,8 @@ class VkAuthActivity : ComponentActivity() {
                                                     injectLoginErrorWatcher(view)
                                                 }
                                                 if (awaitingLoginBeforeJoin) {
-                                                    checkLoginThenOpenJoin(view, url)
-                                                    injectLoginErrorWatcher(view)
+                                                    checkLoginThenJoin(view, url)
+                                                    if (!joiningAfterLogin) injectLoginErrorWatcher(view)
                                                 }
                                             }
 
@@ -924,7 +923,7 @@ class VkAuthActivity : ComponentActivity() {
                                     }
                                 }
                             )
-                            if (isLoading) {
+                            if (isLoading || joiningAfterLogin) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.align(Alignment.Center).size(48.dp)
                                 )
@@ -951,7 +950,7 @@ class VkAuthActivity : ComponentActivity() {
     }
 
     private fun maybeRetryLogin(reason: String) {
-        if (loginHandled || loginRetryInProgress) return
+        if (loginHandled || loginRetryInProgress || joiningAfterLogin) return
         if (loginErrorHandledForAttempt == loginFlowAttempt) return
         val needsLogin = screenMode == VkAuthScreenMode.LOGIN || awaitingLoginBeforeJoin
         if (!needsLogin) return
@@ -989,18 +988,27 @@ class VkAuthActivity : ComponentActivity() {
         loginRetryInProgress = false
     }
 
-    private fun checkLoginThenOpenJoin(view: WebView?, pageUrl: String?) {
+    private fun checkLoginThenJoin(view: WebView?, pageUrl: String?) {
         if (!awaitingLoginBeforeJoin || screenMode != VkAuthScreenMode.JOIN_CALL) return
-        val sid = VkAuthWebViewManager.vkRemixSid()
-        if (sid.length < 8) return
+        if (joiningAfterLogin || isFinishing || isOnVkLoginFlow(pageUrl)) return
+        val webView = view ?: return
+        if (VkAuthWebViewManager.vkRemixSid().length < 8) return
 
-        if (isOnVkLoginFlow(pageUrl)) return
-
-        awaitingLoginBeforeJoin = false
-        joinUrlIndex = 0
-        join404Retries = 0
-        VkAuthWebViewManager.logAuth("Вход VK выполнен, открываем звонок")
-        view?.loadUrl(currentJoinUrl())
+        joiningAfterLogin = true
+        lifecycleScope.launch {
+            val creds = VkApiJoin.join(applicationContext, joinHash)
+            if (isFinishing || VkAuthWebViewManager.activeActivity !== this@VkAuthActivity) return@launch
+            joiningAfterLogin = false
+            awaitingLoginBeforeJoin = false
+            if (creds != null) {
+                VkAuthWebViewManager.notifyTurnResult(Result.success(creds))
+                finish()
+            } else {
+                joinUrlIndex = 0
+                join404Retries = 0
+                webView.loadUrl(currentJoinUrl())
+            }
+        }
     }
 
     private fun checkJoinPageOrRetry(view: WebView?, pageUrl: String?) {
