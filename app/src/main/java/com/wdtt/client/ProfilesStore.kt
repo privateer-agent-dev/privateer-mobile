@@ -48,6 +48,13 @@ data class ProfileSubscription(
     val lastSyncError: String = ""
 )
 
+internal fun ProfileSubscription.isPrivateerMobile(): Boolean {
+    val uri = Uri.parse(url.trim())
+    val path = uri.pathSegments
+    return uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank() &&
+        path.size == 3 && path[0] == "sub" && path[1] == "mobile"
+}
+
 class ProfilesStore(context: Context) {
     private val appContext = context.applicationContext
     private val settings = SettingsStore(appContext)
@@ -473,11 +480,7 @@ class ProfilesStore(context: Context) {
     suspend fun isPrivateerMobileProfile(id: String): Boolean {
         val groupId = getProfileOnce(id)?.groupId?.takeIf { it.isNotBlank() } ?: return false
         return subscriptions.first().any { subscription ->
-            if (subscription.groupId != groupId) return@any false
-            val uri = Uri.parse(subscription.url.trim())
-            val path = uri.pathSegments
-            uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank() &&
-                path.size == 3 && path[0] == "sub" && path[1] == "mobile"
+            subscription.groupId == groupId && subscription.isPrivateerMobile()
         }
     }
 

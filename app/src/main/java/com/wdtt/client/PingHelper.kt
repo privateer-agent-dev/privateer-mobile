@@ -6,6 +6,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -14,13 +15,26 @@ object PingHelper {
     val pingResults = androidx.compose.runtime.mutableStateMapOf<String, Long>()
     val pingingState = androidx.compose.runtime.mutableStateMapOf<String, Boolean>()
 
+    fun usesTunnelLatency(
+        profile: ConnectionProfile,
+        subscriptions: List<ProfileSubscription>,
+        vkAuthMode: String,
+    ): Boolean = !vkAuthMode.equals("anonymous", ignoreCase = true) ||
+        (profile.groupId.isNotBlank() && subscriptions.any {
+            it.groupId == profile.groupId && it.isPrivateerMobile()
+        })
+
     /**
      * Executes a ping command via the proxy-turn-vk Go binary in -ping-only mode.
-     * Returns the latency in milliseconds, or -1 if it fails or times out.
+     * Returns milliseconds, -1 on failure, or null for profiles that use tunnel latency.
      */
     private const val PING_TIMEOUT_MS = 60_000L
 
-    suspend fun measurePing(context: android.content.Context, profile: ConnectionProfile): Long = withContext(Dispatchers.IO) {
+    suspend fun measurePing(context: android.content.Context, profile: ConnectionProfile): Long? = withContext(Dispatchers.IO) {
+        val store = SettingsStore(context)
+        if (!store.vkAuthMode.first().equals("anonymous", ignoreCase = true) ||
+            ProfilesStore(context).isPrivateerMobileProfile(profile.id)
+        ) return@withContext null
         android.util.Log.d("PingHelper", "=== Starting ping for profile: ${profile.id} peer=${profile.peer} ===")
         try {
             val binaryPath = context.applicationInfo.nativeLibraryDir + "/libclient.so"
@@ -42,7 +56,6 @@ object PingHelper {
             }
             android.util.Log.d("PingHelper", "Hash: ${firstHash.take(8)}... Peer: ${profile.peer}")
 
-            val store = SettingsStore(context)
             val manualPorts = store.manualPortsEnabled.first()
             val defaultPort = if (manualPorts) store.serverDtlsPort.first() else 56000
             val peerWithPort = PeerAddress.ensurePort(profile.peer, defaultPort)
@@ -101,8 +114,9 @@ object PingHelper {
                 // прийти позже фиксированной паузы, и результат терялся.
                 outputJob.join()
             } catch (e: TimeoutCancellationException) {
-                process.destroyForcibly()
                 android.util.Log.e("PingHelper", "Ping process timed out after ${PING_TIMEOUT_MS / 1000}s")
+            } finally {
+                if (process.isAlive) process.destroyForcibly()
             }
 
             android.util.Log.d("PingHelper", "Process finished: exitVal=$exitVal timeMs=$timeMs")
@@ -110,6 +124,8 @@ object PingHelper {
             if (timeMs != -1L) {
                 return@withContext timeMs
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             android.util.Log.e("PingHelper", "Exception during ping", e)
         }

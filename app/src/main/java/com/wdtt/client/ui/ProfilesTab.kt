@@ -52,7 +52,9 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.CheckCircle
 import com.wdtt.client.PeerAddress
 import com.wdtt.client.ConnectionProfile
+import com.wdtt.client.PingHelper
 import com.wdtt.client.ProfilesStore
+import com.wdtt.client.TunnelManager
 import android.widget.Toast
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -150,20 +152,31 @@ fun ProfilesTab(
     val snackbarHostState = remember { SnackbarHostState() }
     var groupToExport by remember { mutableStateOf<ProfileGroup?>(null) }
     val globalHashes by settingsStore.globalVkHashes.collectAsStateWithLifecycle(initialValue = "")
+    val vkAuthMode by settingsStore.vkAuthMode.collectAsStateWithLifecycle(initialValue = "anonymous")
+    val running by TunnelManager.running.collectAsStateWithLifecycle()
+    val tunnelLatency by TunnelManager.tunnelLatency.collectAsStateWithLifecycle()
+    val standalonePingIds = profiles.filterNot { PingHelper.usesTunnelLatency(it, subscriptions, vkAuthMode) }
+        .map { it.id }.toSet()
 
-    val pingResults = com.wdtt.client.PingHelper.pingResults
-    val pingingState = com.wdtt.client.PingHelper.pingingState
+    val pingResults = PingHelper.pingResults
+    val pingingState = PingHelper.pingingState
+
+    fun profileLatency(profile: ConnectionProfile): Long? {
+        if (profile.id in standalonePingIds) return pingResults[profile.id]
+        return tunnelLatency?.takeIf { running && it.profileId == profile.id }?.millis
+    }
 
     fun pingProfile(profile: ConnectionProfile) {
-        if (pingingState[profile.id] == true) return
+        if (profile.id !in standalonePingIds || pingingState[profile.id] == true) return
         pingingState[profile.id] = true
         scope.launch {
-            // Resolve effective hashes: use global if profile says so
-            val effectiveHashes = if (profile.useGlobalHashes) globalHashes.ifEmpty { profile.vkHashes } else profile.vkHashes
-            val profileWithHashes = profile.copy(vkHashes = effectiveHashes)
-            val result = com.wdtt.client.PingHelper.measurePing(context, profileWithHashes)
-            pingResults[profile.id] = result
-            pingingState[profile.id] = false
+            try {
+                val effectiveHashes = if (profile.useGlobalHashes) globalHashes.ifEmpty { profile.vkHashes } else profile.vkHashes
+                val profileWithHashes = profile.copy(vkHashes = effectiveHashes)
+                PingHelper.measurePing(context, profileWithHashes)?.let { pingResults[profile.id] = it }
+            } finally {
+                pingingState[profile.id] = false
+            }
         }
     }
 
@@ -301,10 +314,10 @@ fun ProfilesTab(
     }
 
     var sortByPing by rememberSaveable { mutableStateOf(false) }
-    val displayProfiles = remember(profiles, pingResults.toMap(), sortByPing) {
+    val displayProfiles = remember(profiles, pingResults.toMap(), sortByPing, standalonePingIds, running, tunnelLatency) {
         if (sortByPing) {
             profiles.sortedWith(compareBy<ConnectionProfile> {
-                val ping = pingResults[it.id]
+                val ping = profileLatency(it)
                 if (ping != null && ping >= 0) ping else Long.MAX_VALUE
             }.thenBy { it.name })
         } else {
@@ -1123,7 +1136,8 @@ fun ProfilesTab(
             Row(horizontalArrangement = Arrangement.spacedBy(0.dp)) {
 
                 androidx.compose.material3.IconButton(
-                    onClick = { pingAllProfiles(profiles) }
+                    onClick = { pingAllProfiles(profiles) },
+                    enabled = standalonePingIds.isNotEmpty()
                 ) {
                     androidx.compose.material3.Icon(
                         imageVector = Icons.Filled.SignalCellularAlt,
@@ -1565,7 +1579,7 @@ fun ProfilesTab(
                                         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f, fill = false)
                                     )
-                                    val pingMs = pingResults[profile.id]
+                                    val pingMs = profileLatency(profile)
                                     if (pingMs != null) {
                                         val color = when {
                                             pingMs < 0 -> MaterialTheme.colorScheme.error
@@ -1581,6 +1595,8 @@ fun ProfilesTab(
                                             maxLines = 1,
                                             softWrap = false
                                         )
+                                    } else if (profile.id !in standalonePingIds) {
+                                        Text("—", style = MaterialTheme.typography.labelSmall)
                                     }
                                 }
 
@@ -1668,7 +1684,7 @@ fun ProfilesTab(
                                         containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
                                         contentColor = MaterialTheme.colorScheme.primary
                                     ),
-                                    enabled = pingingState[profile.id] != true
+                                    enabled = profile.id in standalonePingIds && pingingState[profile.id] != true
                                 ) {
                                     if (pingingState[profile.id] == true) {
                                         CircularProgressIndicator(
