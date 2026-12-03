@@ -4,7 +4,7 @@ name: Build APK
 # Артефакты качаются со страницы запуска. Ставятся на телефон без подписи-релиза.
 on:
   push:
-    branches: [privateer, main, master]
+    branches: [privateer, main, master, ci/vk-login-onboarding]
   pull_request:
   workflow_dispatch:
 
