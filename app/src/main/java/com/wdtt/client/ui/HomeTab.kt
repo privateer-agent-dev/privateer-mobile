@@ -113,11 +113,15 @@ fun PrivateerHome(settingsStore: SettingsStore) {
 
     val running by TunnelManager.running.collectAsStateWithLifecycle()
     val vkConnectionAuth by TunnelManager.vkConnectionAuth.collectAsStateWithLifecycle()
+    val tunnelLatency by TunnelManager.tunnelLatency.collectAsStateWithLifecycle()
     val stats by TunnelManager.stats.collectAsStateWithLifecycle()
     val profiles by profilesStore.profiles.collectAsStateWithLifecycle(initialValue = emptyList<ConnectionProfile>())
     val subs by profilesStore.subscriptions.collectAsStateWithLifecycle(initialValue = emptyList<ProfileSubscription>())
     val currentProfileId by settingsStore.currentProfileId.collectAsStateWithLifecycle(initialValue = "")
     val globalHashes by settingsStore.globalVkHashes.collectAsStateWithLifecycle(initialValue = "")
+    val vkAuthMode by settingsStore.vkAuthMode.collectAsStateWithLifecycle(initialValue = "anonymous")
+    val standalonePingIds = profiles.filterNot { PingHelper.usesTunnelLatency(it, subs, vkAuthMode) }
+        .map { it.id }.toSet()
 
     var showAddDialog by remember { mutableStateOf(false) }
     var showDiag by remember { mutableStateOf(false) }
@@ -159,10 +163,10 @@ fun PrivateerHome(settingsStore: SettingsStore) {
     }
 
     suspend fun pingNow(p: ConnectionProfile) {
-        if (PingHelper.pingingState[p.id] == true) return
+        if (p.id !in standalonePingIds || PingHelper.pingingState[p.id] == true) return
         PingHelper.pingingState[p.id] = true
         try {
-            PingHelper.pingResults[p.id] = PingHelper.measurePing(context, withEffectiveHashes(p))
+            PingHelper.measurePing(context, withEffectiveHashes(p))?.let { PingHelper.pingResults[p.id] = it }
         } finally {
             // Без finally уход с экрана посреди замера оставлял профиль
             // «пингуется» навсегда, и повторный тап уже ничего не запускал.
@@ -177,7 +181,7 @@ fun PrivateerHome(settingsStore: SettingsStore) {
     // Авто-пинг при раскрытии списка — ПО ОЧЕРЕДИ. Параллельный запуск дёргал
     // VK со всех профилей разом: это рискует упереться в ограничение частоты и
     // получить капчу с блокировкой, которая ударит и по живому туннелю.
-    LaunchedEffect(expanded, profiles.size) {
+    LaunchedEffect(expanded, standalonePingIds) {
         if (expanded) {
             profiles.filter { PingHelper.pingResults[it.id] == null }
                 .forEach { pingNow(it) }
@@ -301,12 +305,15 @@ fun PrivateerHome(settingsStore: SettingsStore) {
                 if (expanded) {
                     Spacer(Modifier.height(6.dp))
                     profiles.forEach { p ->
+                        val standalonePing = p.id in standalonePingIds
+                        val pingMs = if (standalonePing) PingHelper.pingResults[p.id]
+                            else tunnelLatency?.takeIf { running && it.profileId == p.id }?.millis
                         ServerRow(
                             name = p.name.ifBlank { "Сервер" },
                             selected = p.id == currentProfileId,
-                            pinging = PingHelper.pingingState[p.id] == true,
-                            pingMs = PingHelper.pingResults[p.id],
-                            onPing = { ping(p) },
+                            pinging = standalonePing && PingHelper.pingingState[p.id] == true,
+                            pingMs = pingMs,
+                            onPing = if (standalonePing) ({ ping(p) }) else null,
                             onClick = { connectSelected(p.id) }
                         )
                         Spacer(Modifier.height(8.dp))
@@ -548,7 +555,7 @@ private fun ServerRow(
     selected: Boolean,
     pinging: Boolean,
     pingMs: Long?,
-    onPing: () -> Unit,
+    onPing: (() -> Unit)?,
     onClick: () -> Unit
 ) {
     Row(
@@ -578,16 +585,19 @@ private fun ServerRow(
 }
 
 @Composable
-private fun PingBadge(pinging: Boolean, pingMs: Long?, onPing: () -> Unit) {
+private fun PingBadge(pinging: Boolean, pingMs: Long?, onPing: (() -> Unit)?) {
+    val textModifier = if (onPing == null) Modifier else
+        Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClick = onPing)
     when {
         pinging -> CircularProgressIndicator(color = P_MAGENTA, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+        pingMs == null && onPing == null -> Text("—", color = TXT_DIM, fontSize = 13.sp)
         pingMs == null -> Icon(
             Icons.Filled.Refresh, contentDescription = "проверить пинг", tint = TXT_DIM,
-            modifier = Modifier.size(18.dp).clip(CircleShape).clickable(onClick = onPing)
+            modifier = Modifier.size(18.dp).clip(CircleShape).clickable { onPing?.invoke() }
         )
         pingMs < 0 -> Text(
             "нет", color = Color(0xFFFF6B6B), fontSize = 13.sp,
-            modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClick = onPing)
+            modifier = textModifier
         )
         else -> Text(
             "$pingMs ms",
@@ -597,7 +607,7 @@ private fun PingBadge(pinging: Boolean, pingMs: Long?, onPing: () -> Unit) {
                 else -> Color(0xFFFF6B6B)
             },
             fontSize = 13.sp, fontWeight = FontWeight.Medium,
-            modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClick = onPing)
+            modifier = textModifier
         )
     }
 }

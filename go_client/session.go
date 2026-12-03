@@ -346,7 +346,9 @@ func RunSession(
 	}()
 
 	if getConfig && configCh != nil {
+		started := time.Now()
 		conf, confErr := RequestConfig(dtlsConn, localPort, deviceID, password)
+		responseMs := time.Since(started).Milliseconds()
 		if confErr != nil {
 			errStr := confErr.Error()
 			if strings.Contains(errStr, "FATAL_AUTH") {
@@ -357,6 +359,7 @@ func RunSession(
 			select {
 			case configCh <- conf:
 				configDelivered = true
+				log.Printf("TUNNEL_RTT|%d", responseMs)
 				log.Printf("[ВОРКЕР #%d] Конфиг получен", sessionID)
 			default:
 				configDelivered = true

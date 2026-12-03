@@ -147,6 +147,12 @@ object VkAuthWebViewManager {
             return Result.failure(IllegalArgumentException("Некорректный VK-хеш"))
         }
         return authMutex.withLock {
+            if (hasVkSessionCookie()) {
+                VkApiJoin.join(context.applicationContext, cleanHash)?.let {
+                    return@withLock Result.success(it)
+                }
+            }
+
             val deferred = CompletableDeferred<Result<VkTurnCreds>>()
             pendingTurnResult.getAndSet(deferred)?.cancel()
 

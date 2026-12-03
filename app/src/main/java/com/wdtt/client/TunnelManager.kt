@@ -41,6 +41,8 @@ data class LogEntry(
 
 enum class VkConnectionAuth { IDLE, IN_PROGRESS, CANCELLED, FAILED }
 
+data class TunnelLatency(val profileId: String, val millis: Long)
+
 object TunnelManager {
     // 100% защита от утечек: единый управляемый глобальный Scope
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -73,6 +75,7 @@ object TunnelManager {
     private val maxRestartBackoffSec = 30
 
     private var activeProfileId = ""
+    private var currentTunnelProfileId = ""
     private var lastSavedTrafficMb = 0.0
     private var lastSessionTrafficMb = 0.0
 
@@ -85,6 +88,8 @@ object TunnelManager {
     val desiredRunning = MutableStateFlow(false)
     private val mutableVkConnectionAuth = MutableStateFlow(VkConnectionAuth.IDLE)
     val vkConnectionAuth = mutableVkConnectionAuth.asStateFlow()
+    private val mutableTunnelLatency = MutableStateFlow<TunnelLatency?>(null)
+    val tunnelLatency = mutableTunnelLatency.asStateFlow()
 
     // Поколение процесса: читатель логов умирающего процесса не должен сбрасывать
     // running у уже запущенного следующего.
@@ -199,6 +204,7 @@ object TunnelManager {
             currentCaptchaMode = params.captchaMode
             currentCaptchaSolveMethod = params.captchaSolveMethod
             activeProfileId = ""
+            currentTunnelProfileId = ""
             lastSavedTrafficMb = 0.0
             lastSessionTrafficMb = 0.0
         }
@@ -213,6 +219,7 @@ object TunnelManager {
                     } catch (_: Exception) {
                         activeProfileId = ""
                     }
+                    currentTunnelProfileId = activeProfileId
 
                     // Privateer: on-connect авторизация — если подписка ЯВНО неактивна,
                     // не подключаем. При сетевых проблемах пропускаем (fail-open).
@@ -369,9 +376,10 @@ object TunnelManager {
                     wrapAuthTimeoutCount = 0
                     lastActiveAtMs = 0L
                     processGeneration++
+                    mutableTunnelLatency.value = null
                     running.value = true
                     mutableVkConnectionAuth.value = VkConnectionAuth.IDLE
-                    startLogReader(processGeneration)
+                    startLogReader(processGeneration, currentTunnelProfileId)
                     startWatchdog(appContext, params)
                 }
 
@@ -388,7 +396,7 @@ object TunnelManager {
     }
 
     @SuppressLint("StaticFieldLeak")
-    private fun startLogReader(generation: Int) {
+    private fun startLogReader(generation: Int, profileId: String) {
         readerJob = scope.launch {
             val reader = process?.inputStream?.bufferedReader() ?: return@launch
             var collectingConfig = false
@@ -411,6 +419,18 @@ object TunnelManager {
                     // Чистим лог от даты из Go (например, "2023/10/24 12:34:56.123456 [ВОРКЕР...")
                     val msgPrefixReplaced = line.replace(Regex("^\\d{4}/\\d{2}/\\d{2}\\s\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?\\s"), "")
                     val lineTrim = msgPrefixReplaced.trim()
+
+                    if (lineTrim.startsWith("TUNNEL_RTT|")) {
+                        val millis = lineTrim.substringAfter('|').toLongOrNull()
+                        synchronized(this@TunnelManager) {
+                            if (isActive && generation == processGeneration &&
+                                profileId.isNotEmpty() && millis != null && millis >= 0
+                            ) {
+                                mutableTunnelLatency.value = TunnelLatency(profileId, millis)
+                            }
+                        }
+                        return@forEachLine
+                    }
 
                     val isError = lineTrim.contains("Ошибка", true) || lineTrim.contains("error", true) || lineTrim.contains("FAIL", true) || lineTrim.contains("timeout", true) || lineTrim.contains("refused", true) || lineTrim.contains("FATAL_AUTH", true)
 
@@ -745,9 +765,12 @@ object TunnelManager {
                 }
                 // Только если нас не обогнал новый процесс: иначе читатель
                 // предыдущего поколения погасит флаг уже работающему туннелю.
-                if (generation == processGeneration) {
-                    running.value = false
-                    process = null
+                synchronized(this@TunnelManager) {
+                    if (generation == processGeneration) {
+                        mutableTunnelLatency.value = null
+                        running.value = false
+                        process = null
+                    }
                 }
             }
         }
