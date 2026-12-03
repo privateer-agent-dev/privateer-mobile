@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="vk_sign_in_title">Войдите в ВК для подключения</string>
+    <string name="vk_sign_in_body">ВК требует вход для этого соединения. После входа VPN подключится автоматически.</string>
+    <string name="vk_sign_in_action">Войти в ВК</string>
+    <string name="vk_sign_in_cancel">Отмена</string>
+    <string name="vk_sign_in_progress">Проверяем вход в ВК…</string>
+    <string name="vk_sign_in_failed">Не удалось подключиться через ВК. Попробуйте ещё раз.</string>
+    <string name="vk_sign_in_certificate_error">Не удалось проверить сертификат ВК.</string>
+    <string name="privateer_connection_start_failed">Не удалось начать подключение. Попробуйте ещё раз.</string>
+</resources>

@@ -24,6 +24,7 @@ import android.os.Message
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -77,6 +78,8 @@ data class VkTurnCreds(
     val password: String,
     val urls: List<String>
 )
+
+private class VkCallUnavailableException : Exception("Ссылка на звонок ВК недействительна или устарела.")
 
 enum class VkAuthScreenMode {
     LOGIN,
@@ -183,15 +186,13 @@ object VkAuthWebViewManager {
 
     suspend fun authenticateAll(context: Context, hashes: List<String>): Map<String, VkTurnCreds> {
         val out = linkedMapOf<String, VkTurnCreds>()
-        for (hash in hashes.distinct()) {
-            val clean = stripVkUrlStatic(hash.trim())
-            if (clean.length < 8) continue
-            val result = authenticate(context, clean)
-            if (result.isFailure) {
-                throw result.exceptionOrNull() ?: Exception("VK auth failed for $clean")
-            }
-            out[clean] = result.getOrThrow()
+        for (hash in hashes.map { stripVkUrlStatic(it.trim()) }.distinct()) {
+            if (hash.length < 8) continue
+            val result = authenticate(context, hash)
+            if (result.exceptionOrNull() is VkCallUnavailableException) continue
+            out[hash] = result.getOrThrow()
         }
+        if (out.isEmpty()) throw VkCallUnavailableException()
         return out
     }
 
@@ -751,6 +752,7 @@ class VkAuthActivity : ComponentActivity() {
         )
 
         setContent {
+            BackHandler { cancelAuth() }
             MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
                 var isLoading by rememberSaveable { mutableStateOf(true) }
 
@@ -772,10 +774,7 @@ class VkAuthActivity : ComponentActivity() {
                                     style = MaterialTheme.typography.bodyMedium
                                 )
                                 IconButton(
-                                    onClick = {
-                                        VkAuthWebViewManager.notifyCancelled()
-                                        finish()
-                                    }
+                                    onClick = ::cancelAuth
                                 ) {
                                     Icon(
                                         Icons.Default.Close,
@@ -842,6 +841,7 @@ class VkAuthActivity : ComponentActivity() {
                                                 super.onPageStarted(view, url, favicon)
                                                 loginRetryInProgress = false
                                                 if (screenMode == VkAuthScreenMode.JOIN_CALL) {
+                                                    if (isOnVkLoginFlow(url)) awaitingLoginBeforeJoin = true
                                                     resetAutoJoinForNewPage(view)
                                                     view?.evaluateJavascript(interceptorJSCode, null)
                                                 }
@@ -877,13 +877,10 @@ class VkAuthActivity : ComponentActivity() {
                                                 handler: SslErrorHandler?,
                                                 error: SslError?
                                             ) {
-                                                val host = error?.url?.let { Uri.parse(it).host }.orEmpty()
-                                                if (host.endsWith("vk.com") || host.endsWith("vk.ru") || host.endsWith("okcdn.ru")) {
-                                                    handler?.proceed()
-                                                } else {
-                                                    handler?.cancel()
-                                                }
+                                                handler?.cancel()
+                                                finishWithAuthError(getString(R.string.vk_sign_in_certificate_error))
                                             }
+
                                         }
                                         webChromeClient = object : WebChromeClient() {
                                             override fun onCreateWindow(
@@ -934,9 +931,13 @@ class VkAuthActivity : ComponentActivity() {
     }
 
     private fun isOnVkLoginFlow(pageUrl: String?): Boolean {
-        val url = pageUrl.orEmpty().lowercase()
-        return (url.contains("id.vk.com") || url.contains("id.vk.ru")) &&
-            (url.contains("authorize") || url.contains("login") || url.contains("auth"))
+        val uri = Uri.parse(pageUrl.orEmpty())
+        val path = uri.path.orEmpty()
+        return when (uri.host) {
+            "id.vk.com", "id.vk.ru" -> true
+            "m.vk.com", "m.vk.ru", "vk.com", "vk.ru" -> path == "/login" || path.startsWith("/login/")
+            else -> false
+        }
     }
 
     private fun injectLoginErrorWatcher(view: WebView?) {
@@ -987,13 +988,12 @@ class VkAuthActivity : ComponentActivity() {
         val sid = VkAuthWebViewManager.vkRemixSid()
         if (sid.length < 8) return
 
-        val url = pageUrl.orEmpty().lowercase()
-        if (isOnVkLoginFlow(url)) return
+        if (isOnVkLoginFlow(pageUrl)) return
 
         awaitingLoginBeforeJoin = false
         joinUrlIndex = 0
         join404Retries = 0
-        VkAuthWebViewManager.logAuth("Вход VK OK, открываем звонок: ${currentJoinUrl()}")
+        VkAuthWebViewManager.logAuth("Вход VK выполнен, открываем звонок")
         view?.loadUrl(currentJoinUrl())
     }
 
@@ -1014,11 +1014,7 @@ class VkAuthActivity : ComponentActivity() {
             if (join404Retries == 0) return@evaluateJavascript
             Log.e("VkAuthWV", "VK call link not found for hash ${joinHash.take(8)}...")
             VkAuthWebViewManager.logAuth("Хеш звонка недействителен: ${joinHash.take(8)}…", isError = true)
-            VkAuthWebViewManager.notifyTurnResult(
-                Result.failure(
-                    Exception("Ссылка на звонок VK недействительна или устарела. Обновите хеш звонка.")
-                )
-            )
+            VkAuthWebViewManager.notifyTurnResult(Result.failure(VkCallUnavailableException()))
             finish()
         }
     }
@@ -1028,8 +1024,7 @@ class VkAuthActivity : ComponentActivity() {
         val sid = VkAuthWebViewManager.vkRemixSid()
         if (sid.length < 8) return
 
-        val url = pageUrl.orEmpty().lowercase()
-        if (isOnVkLoginFlow(url)) return
+        if (isOnVkLoginFlow(pageUrl)) return
 
         loginHandled = true
         VkAuthWebViewManager.logAuth("Вход VK выполнен, закрываем WebView")
@@ -1049,15 +1044,29 @@ class VkAuthActivity : ComponentActivity() {
                 if (url.isNotBlank()) urls.add(url)
             }
             if (user.isBlank() || pass.isBlank() || urls.isEmpty()) {
-                VkAuthWebViewManager.logAuth("Неполный turn_server: $json", isError = true)
+                VkAuthWebViewManager.logAuth("Неполные данные TURN", isError = true)
                 return
             }
             VkAuthWebViewManager.logAuth("TURN получены, urls=${urls.size}")
             VkAuthWebViewManager.notifyTurnResult(Result.success(VkTurnCreds(user, pass, urls)))
             finish()
-        } catch (e: Exception) {
-            Log.e("VkAuthWV", "parse error: ${e.message}")
+        } catch (_: Exception) {
+            Log.e("VkAuthWV", "Не удалось разобрать данные TURN")
         }
+    }
+
+    private fun cancelAuth() {
+        VkAuthWebViewManager.notifyCancelled()
+        finish()
+    }
+
+    private fun finishWithAuthError(message: String) {
+        val error = IllegalStateException(message)
+        when (screenMode) {
+            VkAuthScreenMode.LOGIN -> VkAuthWebViewManager.notifyLoginFailure(error)
+            VkAuthScreenMode.JOIN_CALL -> VkAuthWebViewManager.notifyTurnResult(Result.failure(error))
+        }
+        finish()
     }
 
     override fun onDestroy() {

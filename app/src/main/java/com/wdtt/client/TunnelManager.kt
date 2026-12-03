@@ -2,11 +2,15 @@ package com.wdtt.client
 
 import android.annotation.SuppressLint
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.first
@@ -35,11 +39,14 @@ data class LogEntry(
     val isError: Boolean = false
 )
 
+enum class VkConnectionAuth { IDLE, IN_PROGRESS, CANCELLED, FAILED }
+
 object TunnelManager {
     // 100% защита от утечек: единый управляемый глобальный Scope
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private var process: Process? = null
+    private var startJob: Job? = null
     private var readerJob: Job? = null
     private var watchdogJob: Job? = null
     private var detailedLogsJob: Job? = null
@@ -76,6 +83,8 @@ object TunnelManager {
     // переходе Wi-Fi → мобильная сеть.
     val running = MutableStateFlow(false)
     val desiredRunning = MutableStateFlow(false)
+    private val mutableVkConnectionAuth = MutableStateFlow(VkConnectionAuth.IDLE)
+    val vkConnectionAuth = mutableVkConnectionAuth.asStateFlow()
 
     // Поколение процесса: читатель логов умирающего процесса не должен сбрасывать
     // running у уже запущенного следующего.
@@ -156,10 +165,12 @@ object TunnelManager {
         }
     }
 
+    @Synchronized
     fun start(context: Context, params: TunnelParams, isSwitching: Boolean = false, forceStart: Boolean = false) {
         android.util.Log.d("WDTT", "TunnelManager.start() called. isSwitching=$isSwitching, forceStart=$forceStart, running=${running.value}")
-        if (running.value && !isSwitching) return
+        if (startJob?.isActive == true || (running.value && !isSwitching)) return
         desiredRunning.value = true
+        mutableVkConnectionAuth.value = VkConnectionAuth.IDLE
         
         val appContext = context.applicationContext // Защита от Memory Leak
         
@@ -194,7 +205,7 @@ object TunnelManager {
         
         wgHelper = WireGuardHelper(appContext)
 
-        scope.launch {
+        startJob = scope.launch {
             try {
                 if (!isSwitching) {
                     try {
@@ -242,6 +253,7 @@ object TunnelManager {
                 if (hashList.isEmpty()) {
                     updateLog("hash_error", "Ошибка: Хеш не указан", 99, true)
                     running.value = false
+                    desiredRunning.value = false
                     return@launch
                 }
                 if (params.connectionPassword.isBlank()) {
@@ -274,10 +286,33 @@ object TunnelManager {
                     VkCaptchaProfile.writeForGo(appContext)
                 }
 
+                val accountCreds = if (accountMode) {
+                    mutableVkConnectionAuth.value = VkConnectionAuth.IN_PROGRESS
+                    try {
+                        VkAuthWebViewManager.authenticateAll(appContext, hashList)
+                    } catch (e: Exception) {
+                        if (!isActive) throw e
+                        val cancelled = e is CancellationException && e !is TimeoutCancellationException
+                        mutableVkConnectionAuth.value = if (cancelled) VkConnectionAuth.CANCELLED else VkConnectionAuth.FAILED
+                        if (!cancelled) {
+                            updateLog("vk_auth_fail", appContext.getString(R.string.vk_sign_in_failed), 99, true)
+                        }
+                        running.value = false
+                        desiredRunning.value = false
+                        return@launch
+                    }
+                } else {
+                    null
+                }
+                val usableHashes = if (accountCreds == null) {
+                    hashList
+                } else {
+                    hashList.filter { stripVkUrlStatic(it) in accountCreds }
+                }
                 val cmd = mutableListOf(
                     binaryPath,
                     "-peer", params.peer,
-                    "-vk", hashList.joinToString(","),
+                    "-vk", usableHashes.joinToString(","),
                     "-n", totalWorkers.toString(),
                     "-listen", "127.0.0.1:${params.port}"
                 )
@@ -301,20 +336,11 @@ object TunnelManager {
                     cmd.add(params.vkAnonPath)
                 }
 
-                if (!params.vkAuthMode.equals("anonymous", ignoreCase = true)) {
-                    try {
-                        updateLog("vk_auth_start", "VK: подтверждаем вход в звонок…", 0, false)
-                        val credsByHash = VkAuthWebViewManager.authenticateAll(appContext, hashList)
-                        val credsFile = VkAuthWebViewManager.writeCredsFile(appContext, credsByHash)
-                        cmd.add("-vk-creds-file")
-                        cmd.add(credsFile.absolutePath)
-                        updateLog("vk_auth_ok", "VK: TURN-учётные данные получены (${credsByHash.size} хеш.)", 0, false)
-                    } catch (e: Exception) {
-                        val msg = e.message ?: e::class.java.simpleName
-                        updateLog("vk_auth_fail", "Ошибка авторизации VK: $msg", 99, true)
-                        running.value = false
-                        return@launch
-                    }
+                if (accountCreds != null) {
+                    val credsFile = VkAuthWebViewManager.writeCredsFile(appContext, accountCreds)
+                    cmd.add("-vk-creds-file")
+                    cmd.add(credsFile.absolutePath)
+                    updateLog("vk_auth_ok", "VK: звонки доступны (${usableHashes.size} из ${hashList.size})", 0, false)
                 }
 
                 val pb = ProcessBuilder(cmd)
@@ -336,16 +362,23 @@ object TunnelManager {
                 }
                 killOrphanedGoProcesses()
 
-                process = pb.start()
-                processStartedAtMs = System.currentTimeMillis()
-                wrapAuthTimeoutCount = 0
-                lastActiveAtMs = 0L
-                processGeneration++
-                running.value = true
-                startLogReader(processGeneration)
-                startWatchdog(appContext, params)
+                synchronized(this@TunnelManager) {
+                    if (!isActive || !desiredRunning.value) return@launch
+                    process = pb.start()
+                    processStartedAtMs = System.currentTimeMillis()
+                    wrapAuthTimeoutCount = 0
+                    lastActiveAtMs = 0L
+                    processGeneration++
+                    running.value = true
+                    mutableVkConnectionAuth.value = VkConnectionAuth.IDLE
+                    startLogReader(processGeneration)
+                    startWatchdog(appContext, params)
+                }
 
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                mutableVkConnectionAuth.value = VkConnectionAuth.IDLE
                 updateLog("critical_start_error", "Критическая ошибка запуска: ${e.message}", 99, true)
                 e.printStackTrace()
                 running.value = false
@@ -1016,14 +1049,17 @@ object TunnelManager {
         updateLog("internal_${message.hashCode()}", message, 50, false)
     }
 
+    @Synchronized
     fun stop() {
+        desiredRunning.value = false
+        startJob?.cancel()
+        mutableVkConnectionAuth.value = VkConnectionAuth.IDLE
         saveRemainingTraffic()
         scope.launch(Dispatchers.Main) {
             wgHelper?.stopTunnel()
         }
         killProcess()
         running.value = false
-        desiredRunning.value = false
         activeWorkers.value = 0
         currentParams = null
         ManlCaptchaWebViewManager.cancelCaptcha()
@@ -1031,6 +1067,9 @@ object TunnelManager {
 
     // Suspend-версия: гарантирует что процесс мёртв и UDP-порт свободен
     suspend fun stopAndWait() {
+        desiredRunning.value = false
+        startJob?.cancelAndJoin()
+        mutableVkConnectionAuth.value = VkConnectionAuth.IDLE
         saveRemainingTraffic()
         val port = currentParams?.port ?: 9000
         withContext(Dispatchers.Main) {

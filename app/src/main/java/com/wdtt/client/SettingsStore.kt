@@ -72,6 +72,7 @@ class SettingsStore(context: Context) {
         private val CAPTCHA_WBV_SOLVE_METHOD = stringPreferencesKey("captcha_wbv_solve_method") // "manual" or "auto"
 
         private val VK_AUTH_MODE = stringPreferencesKey("vk_auth_mode") // "account" or "anonymous"
+        private val PRIVATEER_VK_SIGN_IN_ACCEPTED = booleanPreferencesKey("privateer_vk_sign_in_accepted")
         private val VK_ANON_PATH = stringPreferencesKey("vk_anon_path") // "vkcalls" or "legacy"
         
         // ═══ VPN Exclusions Mode ═══
@@ -172,6 +173,9 @@ class SettingsStore(context: Context) {
     val captchaMode: Flow<String> = dataStore.data.map { it[CAPTCHA_MODE] ?: "auto" }
     val captchaSolveMethod: Flow<String> = dataStore.data.map { it[CAPTCHA_SOLVE_METHOD] ?: "auto" }
     val vkAuthMode: Flow<String> = dataStore.data.map { it[VK_AUTH_MODE] ?: "anonymous" }
+    val privateerVkSignInAccepted: Flow<Boolean> = dataStore.data.map {
+        it[PRIVATEER_VK_SIGN_IN_ACCEPTED] ?: false
+    }
     val vkAnonPath: Flow<String> = dataStore.data.map { it[VK_ANON_PATH] ?: "vkcalls" }
     val captchaWbvSolveMethod: Flow<String> = dataStore.data.map { it[CAPTCHA_WBV_SOLVE_METHOD] ?: "auto" }
 
@@ -453,6 +457,10 @@ class SettingsStore(context: Context) {
         dataStore.edit { prefs ->
             prefs[VK_AUTH_MODE] = normalized
         }
+    }
+
+    suspend fun acceptPrivateerVkSignIn() {
+        dataStore.edit { it[PRIVATEER_VK_SIGN_IN_ACCEPTED] = true }
     }
 
     suspend fun saveVkAnonPath(path: String) {

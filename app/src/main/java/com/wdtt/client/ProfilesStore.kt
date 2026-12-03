@@ -1,6 +1,7 @@
 package com.wdtt.client
 
 import android.content.Context
+import android.net.Uri
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
@@ -469,9 +470,20 @@ class ProfilesStore(context: Context) {
         }
     }
 
-    // Apply profile: save to SettingsStore
-    suspend fun applyProfile(context: Context, id: String) {
-        val p = getProfileOnce(id) ?: return
+    suspend fun isPrivateerMobileProfile(id: String): Boolean {
+        val groupId = getProfileOnce(id)?.groupId?.takeIf { it.isNotBlank() } ?: return false
+        return subscriptions.first().any { subscription ->
+            if (subscription.groupId != groupId) return@any false
+            val uri = Uri.parse(subscription.url.trim())
+            val path = uri.pathSegments
+            uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank() &&
+                path.size == 3 && path[0] == "sub" && path[1] == "mobile"
+        }
+    }
+
+    // Apply profile: save to SettingsStore.
+    suspend fun applyProfile(context: Context, id: String): Boolean {
+        val p = getProfileOnce(id) ?: return false
         // save to settings
         val finalHashes = if (p.useGlobalHashes) {
             val global = settings.globalVkHashes.first()
@@ -485,5 +497,6 @@ class ProfilesStore(context: Context) {
         settings.save(peerWithPort, finalHashes, "", p.workersPerHash, "udp", p.listenPort)
         settings.saveConnectionPassword(p.password)
         settings.saveCurrentProfile(p.id, p.name)
+        return true
     }
 }

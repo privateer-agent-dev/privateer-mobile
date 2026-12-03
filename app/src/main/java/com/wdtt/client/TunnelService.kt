@@ -94,7 +94,7 @@ class TunnelService : Service() {
                             protocol = intent.getStringExtra("protocol")?.takeIf { it.isNotEmpty() } ?: store.protocol.first(),
                             captchaMode = sanitizeCaptchaMode(intent.getStringExtra("captcha_mode")?.takeIf { it.isNotEmpty() } ?: store.captchaMode.first()),
                             captchaSolveMethod = intent.getStringExtra("captcha_solve_method")?.takeIf { it.isNotEmpty() } ?: store.captchaSolveMethod.first(),
-                            vkAuthMode = intent.getStringExtra("vk_auth_mode")?.takeIf { it.isNotEmpty() } ?: store.vkAuthMode.first(),
+                            vkAuthMode = resolveVkAuthMode(store, intent.getStringExtra("vk_auth_mode")),
                             vkAnonPath = sanitizeVkAnonPath(intent.getStringExtra("vk_anon_path")?.takeIf { it.isNotEmpty() } ?: store.vkAnonPath.first()),
                             detailedLogs = store.detailedLogs.first()
                         )
@@ -155,7 +155,7 @@ class TunnelService : Service() {
                     connectionPassword = store.connectionPassword.first(),
                     captchaMode = sanitizeCaptchaMode(store.captchaMode.first()),
                     captchaSolveMethod = store.captchaSolveMethod.first(),
-                    vkAuthMode = store.vkAuthMode.first(),
+                    vkAuthMode = resolveVkAuthMode(store),
                     vkAnonPath = sanitizeVkAnonPath(store.vkAnonPath.first()),
                     detailedLogs = store.detailedLogs.first()
                 )
@@ -174,6 +174,15 @@ class TunnelService : Service() {
                 }
             }
         }
+    }
+
+    private suspend fun resolveVkAuthMode(store: SettingsStore, explicitMode: String? = null): String {
+        if (!explicitMode.isNullOrEmpty()) return explicitMode
+        val mode = store.vkAuthMode.first()
+        if (mode != "anonymous" || !store.privateerVkSignInAccepted.first()) return mode
+
+        val profileId = store.currentProfileId.first()
+        return if (ProfilesStore(applicationContext).isPrivateerMobileProfile(profileId)) "account" else mode
     }
 
     private fun startTunnel(params: TunnelParams, forceStart: Boolean = false) {
@@ -385,6 +394,13 @@ class TunnelService : Service() {
                 if (!TunnelManager.desiredRunning.value && !isTunnelPaused) {
                     stopSelf()
                     break
+                }
+
+                if (TunnelManager.vkConnectionAuth.value == VkConnectionAuth.IN_PROGRESS) {
+                    downSinceMs = 0L
+                    updateNotification(getString(R.string.vk_sign_in_progress))
+                    delay(2000)
+                    continue
                 }
 
                 // Страховка от зависания: намерение есть, а процесс не поднимается.

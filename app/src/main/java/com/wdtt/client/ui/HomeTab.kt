@@ -56,6 +56,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,6 +69,7 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -79,8 +81,12 @@ import com.wdtt.client.MainActivity
 import com.wdtt.client.PingHelper
 import com.wdtt.client.ProfileSubscription
 import com.wdtt.client.ProfilesStore
+import com.wdtt.client.R
 import com.wdtt.client.SettingsStore
 import com.wdtt.client.TunnelManager
+import com.wdtt.client.VkAuthWebViewManager
+import com.wdtt.client.VkConnectionAuth
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -106,6 +112,7 @@ fun PrivateerHome(settingsStore: SettingsStore) {
     val profilesStore = remember { ProfilesStore(context) }
 
     val running by TunnelManager.running.collectAsStateWithLifecycle()
+    val vkConnectionAuth by TunnelManager.vkConnectionAuth.collectAsStateWithLifecycle()
     val stats by TunnelManager.stats.collectAsStateWithLifecycle()
     val profiles by profilesStore.profiles.collectAsStateWithLifecycle(initialValue = emptyList<ConnectionProfile>())
     val subs by profilesStore.subscriptions.collectAsStateWithLifecycle(initialValue = emptyList<ProfileSubscription>())
@@ -118,8 +125,15 @@ fun PrivateerHome(settingsStore: SettingsStore) {
     var subInput by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var connecting by remember { mutableStateOf(false) }
+    var vkSignInProfileId by rememberSaveable { mutableStateOf<String?>(null) }
+    val vkSignInInProgress = vkConnectionAuth == VkConnectionAuth.IN_PROGRESS
+    val connectionInProgress = connecting || vkSignInInProgress
 
-    LaunchedEffect(running) { if (running) connecting = false }
+    LaunchedEffect(running, vkConnectionAuth) {
+        if (running || vkConnectionAuth == VkConnectionAuth.FAILED || vkConnectionAuth == VkConnectionAuth.CANCELLED) {
+            connecting = false
+        }
+    }
     LaunchedEffect(connecting) {
         if (connecting) { delay(25000); if (!TunnelManager.running.value) connecting = false }
     }
@@ -173,23 +187,52 @@ fun PrivateerHome(settingsStore: SettingsStore) {
     val hasProfile = profiles.isNotEmpty()
     val subName = subs.firstOrNull()?.name?.takeIf { it.isNotBlank() } ?: "Privateer"
     val statusText = when {
+        vkSignInInProgress -> stringResource(R.string.vk_sign_in_progress)
         running -> "Защищено"
         connecting -> "Подключение"
+        vkConnectionAuth == VkConnectionAuth.FAILED -> stringResource(R.string.vk_sign_in_failed)
         else -> "Отключено"
     }
     val statusColor by animateColorAsState(
-        targetValue = if (running) ACCENT else if (connecting) P_MAGENTA else TXT_DIM,
+        targetValue = if (running) ACCENT else if (connectionInProgress) P_MAGENTA else TXT_DIM,
         animationSpec = tween(400), label = "status"
     )
     val trafficMb = remember(stats) { parseTrafficMb(stats) }
 
-    fun connectSelected(profileId: String?) {
+    fun connectSelected(profileId: String?, acceptVkSignIn: Boolean = false) {
+        if (connecting || TunnelManager.vkConnectionAuth.value == VkConnectionAuth.IN_PROGRESS || vkSignInProfileId != null) return
+        val id = profileId ?: profiles.firstOrNull()?.id ?: return
+        connecting = true
         scope.launch {
-            val id = profileId ?: profiles.firstOrNull()?.id ?: return@launch
-            profilesStore.applyProfile(context, id)
-            if (running) { MainActivity.currentActivity?.disconnectTunnel(); delay(600) }
-            connecting = true
-            MainActivity.currentActivity?.connectTunnel()
+            var startRequested = false
+            try {
+                val activity = MainActivity.currentActivity ?: return@launch
+                val isPrivateerMobile = profilesStore.isPrivateerMobileProfile(id)
+                if (isPrivateerMobile && !acceptVkSignIn) {
+                    val hasAccepted = settingsStore.privateerVkSignInAccepted.first() ||
+                        settingsStore.vkAuthMode.first() == "account"
+                    if (!hasAccepted || !VkAuthWebViewManager.hasVkSessionCookie()) {
+                        vkSignInProfileId = id
+                        return@launch
+                    }
+                }
+                if (acceptVkSignIn && !isPrivateerMobile) return@launch
+                if (!profilesStore.applyProfile(context, id)) return@launch
+                if (acceptVkSignIn) settingsStore.acceptPrivateerVkSignIn()
+
+                if (TunnelManager.running.value) {
+                    activity.disconnectTunnel()
+                    delay(600)
+                }
+                activity.connectTunnel { connecting = false }
+                startRequested = true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                Toast.makeText(context, R.string.privateer_connection_start_failed, Toast.LENGTH_LONG).show()
+            } finally {
+                if (!startRequested) connecting = false
+            }
         }
     }
 
@@ -211,11 +254,17 @@ fun PrivateerHome(settingsStore: SettingsStore) {
 
             ConnectOrb(
                 running = running,
-                connecting = connecting,
+                connecting = connectionInProgress,
                 onClick = {
-                    if (running) { MainActivity.currentActivity?.disconnectTunnel(); connecting = false }
-                    else if (!hasProfile) { subInput = clipboardTextOrEmpty(context); showAddDialog = true }
-                    else connectSelected(currentProfileId.takeIf { it.isNotEmpty() })
+                    when {
+                        connecting || TunnelManager.vkConnectionAuth.value == VkConnectionAuth.IN_PROGRESS -> Unit
+                        running -> MainActivity.currentActivity?.disconnectTunnel()
+                        !hasProfile -> {
+                            subInput = clipboardTextOrEmpty(context)
+                            showAddDialog = true
+                        }
+                        else -> connectSelected(currentProfileId.takeIf { it.isNotEmpty() })
+                    }
                 }
             )
 
@@ -330,6 +379,26 @@ fun PrivateerHome(settingsStore: SettingsStore) {
                 ) { Text("Добавить", color = P_MAGENTA) }
             },
             dismissButton = { TextButton(onClick = { if (!busy) showAddDialog = false }) { Text("Отмена", color = TXT_DIM) } }
+        )
+    }
+
+    vkSignInProfileId?.let { profileId ->
+        AlertDialog(
+            containerColor = CARD,
+            onDismissRequest = { vkSignInProfileId = null },
+            title = { Text(stringResource(R.string.vk_sign_in_title), color = TXT) },
+            text = { Text(stringResource(R.string.vk_sign_in_body), color = TXT_DIM) },
+            confirmButton = {
+                TextButton(onClick = {
+                    vkSignInProfileId = null
+                    connectSelected(profileId, acceptVkSignIn = true)
+                }) { Text(stringResource(R.string.vk_sign_in_action), color = P_MAGENTA) }
+            },
+            dismissButton = {
+                TextButton(onClick = { vkSignInProfileId = null }) {
+                    Text(stringResource(R.string.vk_sign_in_cancel), color = TXT_DIM)
+                }
+            }
         )
     }
 

@@ -1,6 +1,7 @@
 package com.wdtt.client
 
 import android.Manifest
+import android.app.Activity
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
@@ -91,21 +92,26 @@ import kotlin.math.sin
 class MainActivity : ComponentActivity() {
 
     private var pendingConnect = false
+    private var onVpnPermissionDenied: (() -> Unit)? = null
 
-    private val vpnLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        // VPN permission dialog finished — если ждали коннекта, стартуем туннель
-        if (pendingConnect) {
-            pendingConnect = false
-            startTunnelService()
+    private val vpnLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val waitingForPermission = pendingConnect
+        pendingConnect = false
+        val onDenied = onVpnPermissionDenied
+        onVpnPermissionDenied = null
+        if (waitingForPermission) {
+            if (result.resultCode == Activity.RESULT_OK) startTunnelService() else onDenied?.invoke()
         }
     }
 
     // Privateer: простой connect/disconnect для потребительского экрана.
     // Параметры туннеля берутся из сохранённого профиля (applyProfile уже записал их в настройки).
-    fun connectTunnel() {
+    fun connectTunnel(onPermissionDenied: () -> Unit) {
+        if (pendingConnect) return
         val vpnIntent = VpnService.prepare(this)
         if (vpnIntent != null) {
             pendingConnect = true
+            onVpnPermissionDenied = onPermissionDenied
             vpnLauncher.launch(vpnIntent)
         } else {
             startTunnelService()
